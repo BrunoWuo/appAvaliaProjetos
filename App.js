@@ -11,7 +11,9 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { supabase } from './lib/supabase';
+import { supabase, insertAvaliacoesBatch, insertAvaliacao } from './lib/supabase';
+import NetInfo from '@react-native-community/netinfo';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 
 
 
@@ -44,6 +46,10 @@ export default function App() {
   const [scores, setScores] = useState({});
   const [totalScore, setTotalScore] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
+  const [isConnected, setIsConnected] = useState(true);
+  const [syncing, setSyncing] = useState(false);
+
+  const PENDING_KEY = '@avaliacoes_pending';
 
   // Calcula a pontuação total sempre que as notas mudarem
   useEffect(() => {
@@ -67,6 +73,133 @@ export default function App() {
     setScores({});
     setTotalScore(0);
   };
+
+  // Salva avaliação localmente (fila de pendências)
+  const savePending = async (evaluationData) => {
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      list.push({ ...evaluationData, _savedAt: new Date().toISOString() });
+      await AsyncStorage.setItem(PENDING_KEY, JSON.stringify(list));
+      console.log('Avaliação salva localmente (pendente).');
+    } catch (e) {
+      console.error('Erro ao salvar avaliação localmente:', e);
+    }
+  };
+
+  // Tenta enviar todas avaliações pendentes ao Supabase
+  const flushPending = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const raw = await AsyncStorage.getItem(PENDING_KEY);
+      const list = raw ? JSON.parse(raw) : [];
+      if (!list.length) {
+        setSyncing(false);
+        return;
+      }
+
+      console.log(`Sincronizando ${list.length} avaliações pendentes...`);
+
+      // Enviar em lotes (batch). Se um lote falhar, tentar item-a-item e remover apenas os que foram enviados com sucesso.
+      const BATCH_SIZE = 10;
+      const remaining = [...list];
+      const successfullySent = [];
+
+      for (let i = 0; i < list.length; i += BATCH_SIZE) {
+        const chunk = list.slice(i, i + BATCH_SIZE);
+        const toInsert = chunk.map(item => {
+          const { _savedAt, ...rest } = item;
+          return rest;
+        });
+
+          try {
+          const { data, error } = await insertAvaliacoesBatch(toInsert);
+          if (error) {
+            console.warn('Erro ao inserir lote, tentando item-a-item:', error.message || error);
+            // Tentar item-a-item
+            for (const item of chunk) {
+              try {
+                const { _savedAt, ...rest } = item;
+                const { data: dItem, error: errItem } = await insertAvaliacao(rest);
+                if (!errItem) {
+                  successfullySent.push(item);
+                } else {
+                  console.warn('Falha ao enviar item:', errItem);
+                }
+              } catch (eItem) {
+                console.error('Exceção ao enviar item:', eItem);
+              }
+            }
+          } else {
+            // lote enviado com sucesso: marcar todos os do chunk como enviados
+            successfullySent.push(...chunk);
+            console.log(`Lote sincronizado (${chunk.length})`);
+          }
+        } catch (exChunk) {
+          console.error('Exceção ao enviar lote:', exChunk);
+          // tentar item-a-item também
+              for (const item of chunk) {
+            try {
+              const { _savedAt, ...rest } = item;
+              const { data: dItem, error: errItem } = await insertAvaliacao(rest);
+              if (!errItem) {
+                successfullySent.push(item);
+              } else {
+                console.warn('Falha ao enviar item após exceção no lote:', errItem);
+              }
+            } catch (eItem) {
+              console.error('Exceção ao enviar item após exceção no lote:', eItem);
+            }
+          }
+        }
+      }
+
+      // Remover os itens enviados com sucesso da lista de pendências
+      if (successfullySent.length) {
+        const sentSet = new Set(successfullySent.map(it => it._savedAt));
+        const stillPending = remaining.filter(it => !sentSet.has(it._savedAt));
+        if (stillPending.length) {
+          await AsyncStorage.setItem(PENDING_KEY, JSON.stringify(stillPending));
+          console.log(`Sincronização parcial: ${successfullySent.length} enviados, ${stillPending.length} permanecem.`);
+        } else {
+          await AsyncStorage.removeItem(PENDING_KEY);
+          console.log('Todas pendências sincronizadas com sucesso');
+        }
+      } else {
+        console.warn('Nenhuma pendência foi sincronizada neste ciclo. Mantendo fila para nova tentativa.');
+      }
+    } catch (e) {
+      console.error('Exceção ao sincronizar pendências:', e);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  // Monitora conexão de rede e aciona flush quando online
+  useEffect(() => {
+    const unsubscribe = NetInfo.addEventListener(state => {
+      const connected = state.isConnected && state.isInternetReachable !== false;
+      setIsConnected(connected);
+      if (connected) {
+        flushPending();
+      }
+    });
+
+    // Ao montar, checa imediatamente e tenta sincronizar se online
+    (async () => {
+      try {
+        const state = await NetInfo.fetch();
+        const connected = state.isConnected && state.isInternetReachable !== false;
+        setIsConnected(connected);
+        if (connected) await flushPending();
+      } catch (e) {
+        console.warn('Não foi possível checar estado da rede:', e);
+      }
+    })();
+
+    return () => unsubscribe();
+  }, []);
 
   // Função para enviar os dados para o Supabase
   const handleSubmit = async () => {
@@ -122,7 +255,17 @@ export default function App() {
               obs: obs.trim() || null,
             };
 
-            // Insere os dados na tabela 'avaliacoes' do Supabase
+            // Se não estiver conectado, salva localmente e retorna
+            if (!isConnected) {
+              await savePending(evaluationData);
+              setIsLoading(false);
+              Alert.alert('Offline', 'Sem conexão. Avaliação salva localmente e será sincronizada quando houver rede.', [
+                { text: 'OK', onPress: resetForm }
+              ]);
+              return;
+            }
+
+            // Tenta inserir os dados na tabela 'avaliacoes' do Supabase
             try {
               const { data, error } = await supabase
                 .from('avaliacoes')
@@ -132,7 +275,11 @@ export default function App() {
 
               if (error) {
                 console.error('Erro ao salvar avaliação:', error);
-                Alert.alert('Erro', 'Ocorreu um erro ao salvar a avaliação. Verifique o console.');
+                // Possível problema de rede/servidor: salva localmente como fallback
+                await savePending(evaluationData);
+                Alert.alert('Salvo localmente', 'Não foi possível enviar para o servidor agora. A avaliação foi salva localmente e será sincronizada automaticamente.', [
+                  { text: 'OK', onPress: resetForm }
+                ]);
                 return;
               }
 
@@ -143,7 +290,9 @@ export default function App() {
             } catch (ex) {
               setIsLoading(false);
               console.error('Exceção ao salvar avaliação:', ex);
-              Alert.alert('Erro', 'Erro inesperado ao salvar a avaliação. Veja o console.');
+              // Salvar localmente como fallback
+              await savePending(evaluationData);
+              Alert.alert('Salvo localmente', 'Erro ao enviar. A avaliação foi salva localmente e será sincronizada quando possível.');
             }
         }},
       ]
@@ -328,7 +477,7 @@ const styles = StyleSheet.create({
     right: 0,
     backgroundColor: '#FDC180',
     padding: 16,
-    paddingBottom: 24,
+    paddingBottom: 64,
     borderTopWidth: 1,
     borderTopColor: '#333',
     flexDirection: 'row',

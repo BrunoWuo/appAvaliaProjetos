@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "appAvaliaProjetos",
+    "name": "Avalia Projetos",
     "slug": "appAvaliaProjetos",
     "version": "1.0.0",
     "orientation": "portrait",
@@ -20,10 +20,16 @@
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#ffffff"
       },
-      "edgeToEdgeEnabled": true
+      "edgeToEdgeEnabled": true,
+      "package": "com.brunocw.appAvaliaProjetos"
     },
     "web": {
       "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "6a9507aa-5c10-4d8b-afd8-4f1fb7283af2"
+      }
     }
   }
 }
